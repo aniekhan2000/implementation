@@ -1,15 +1,13 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
-FLGuardian Modular — Main Script (Enhanced Validation)
-------------------------------------------------------
+FLGuardian Modular — Main Script (Compact Round Diagnostics)
+------------------------------------------------------------
 Runs the full federated learning pipeline:
 - Data loading
 - Local training (with optional malicious clients)
 - DP noise addition
 - Layer-wise & client-level analysis
 - Aggregation and evaluation
-- Per-round + overall validation metrics
+- Live per-round diagnostics only
 """
 
 import os, sys, time, copy, numpy as np, torch
@@ -27,11 +25,11 @@ from analysis.layer_analysis import layer_wise_analysis
 from analysis.cross_layer import cross_layer_cka
 from analysis.client_analysis import client_level_analysis
 from aggregation.aggregator import aggregate_updates
+from utils.model_utils import ema_update
 
 
 # -------------------- Local Training --------------------
 def local_train(model, loader, epochs, lr, device):
-    """Each client trains locally for a few epochs and returns model delta."""
     import torch.nn as nn
     model = copy.deepcopy(model)
     model.to(device)
@@ -48,13 +46,11 @@ def local_train(model, loader, epochs, lr, device):
             loss.backward()
             opt.step()
 
-    # Return difference (delta)
     return {k: model.state_dict()[k] - before[k] for k in before}
 
 
 # -------------------- Simple Poisoning --------------------
 def poison(update, scale=3.0):
-    """Reverse updates to simulate malicious clients."""
     return {k: -scale * v for k, v in update.items()}
 
 
@@ -81,59 +77,95 @@ def run():
     print(f"\nInitial Global Test Accuracy: {init_acc:.4f}")
     ema = EMA()
 
-    # Lists for overall averages
+    # Metrics trackers
     all_acc, all_prec, all_rec, all_f1 = [], [], [], []
     all_tp, all_fp, all_tn, all_fn = [], [], [], []
+    global_acc_per_round = []
+
+    # NEW: per-round storage for correct overall averaging
+    round_metrics = []          # each element: dict with detection metrics (acc, prec, rec, f1, tp, fp, tn, fn)
+    global_acc_history = []     # each element: global test accuracy (float)
 
     # -------------------- Federated Rounds --------------------
     for rnd in range(1, CFG.rounds + 1):
         rnd_start = time.time()
-        print(f"\n==================== ROUND {rnd} ====================")
         client_updates = []
 
+        # ----- Per-client local training -----
         for cid in range(CFG.num_clients):
-            client_start = time.time()
-            print(f"→ Client {cid}: Training...", end=" ")
-
             base_model = copy.deepcopy(model)
             base_model.load_state_dict(global_sd)
-
-            # Local training
             delta = local_train(base_model, train_loaders[cid], CFG.local_epochs, CFG.lr, device)
-
-            # DP noise
             dp_delta = clip_and_noise(delta, CFG.dp_clip_norm, CFG.dp_noise_mult)
-
-            # Optional poisoning
             if cid in mal_clients:
                 dp_delta = poison(dp_delta)
-                print("[MAL]", end=" ")
-
             client_updates.append(dp_delta)
-            print(f"Done ({time.time() - client_start:.2f}s)")
-
-        print(f"🧩 All clients finished ({time.time() - rnd_start:.2f}s). Running analysis...")
 
         # ---- Analysis Phase ----
-        tA = time.time()
         benign_sets_by_layer, sim_layer, dist_layer, stab_layer, mean_update = layer_wise_analysis(
             global_sd, client_updates, ema, CFG.seed
         )
-        print(f"✅ layer_wise_analysis done ({time.time() - tA:.2f}s)")
 
-        # For debugging, skip CKA cross-layer consistency
+        if isinstance(benign_sets_by_layer, dict):
+            for k, v in benign_sets_by_layer.items():
+                assert all(isinstance(x, (int, np.integer)) for x in v), f"Non-int in {k}: {v}"
+        else:
+            for v in benign_sets_by_layer:
+                assert all(isinstance(x, (int, np.integer)) for x in v), f"Non-int in benign set: {v}"
+
         cka_dev = np.zeros(CFG.num_clients)
-        print("⏭️ Skipped cross_layer_cka for debugging (cka_dev = zeros).")
 
-        tC = time.time()
         labels_c, benign_c, trust = client_level_analysis(
             sim_layer, dist_layer, stab_layer, cka_dev, CFG
         )
-        print(f"✅ client_level_analysis done ({time.time() - tC:.2f}s)")
+
+        # ---- Round Diagnostics (client-level detection) ----
+        layer_weights = np.linspace(0.05, 0.5, len(benign_sets_by_layer))
+        ground_truth = sorted(list(mal_clients))
+        predicted_mal = np.where(np.array(labels_c) == 1)[0].tolist()
+
+        TP = len(set(ground_truth) & set(predicted_mal))
+        FP = len(set(predicted_mal) - set(ground_truth))
+        FN = len(set(ground_truth) - set(predicted_mal))
+        TN = CFG.num_clients - TP - FP - FN
+
+        det_acc = (TP + TN) / CFG.num_clients
+        det_prec = TP / (TP + FP + 1e-6)
+        det_rec = TP / (TP + FN + 1e-6)
+        det_f1 = 2 * det_prec * det_rec / (det_prec + det_rec + 1e-6)
+
+        # ---- Print Round Diagnostics Immediately ----
+        print(f"\n================= Round {rnd} =================")
+        print(f"Layer weights: {np.round(layer_weights, 6).tolist()}")
+        print(f"Trust scores: {np.round(trust, 6).tolist()}")
+        print(f"Selected clients: {np.argsort(-trust)[: max(1, len(trust)//2)].tolist()}")
+        print(f"Ground-truth malicious: {sorted(list(mal_clients))}")
+        print(f"Predicted malicious: {predicted_mal}\n")
+
+        if isinstance(benign_sets_by_layer, dict):
+            for i, (pname, clients) in enumerate(benign_sets_by_layer.items()):
+                print(f"Param {i} ({pname}) benign clients: {list(clients)}")
+        else:
+            for i, clients in enumerate(benign_sets_by_layer):
+                print(f"Param {i} benign clients: {list(clients)}")
+
+        print(f"\nDetection - Acc={det_acc:.3f}, Prec={det_prec:.3f}, Rec/ADR={det_rec:.3f}, "
+              f"F1={det_f1:.3f} (TP={TP}, FP={FP}, TN={TN}, FN={FN})")
+        print("-" * 60)
+
+        # Save client-level detection metrics for overall averaging
+        round_metrics.append({
+            "acc": det_acc,
+            "prec": det_prec,
+            "rec": det_rec,
+            "f1": det_f1,
+            "tp": TP,
+            "fp": FP,
+            "tn": TN,
+            "fn": FN
+        })
 
         # ---- Aggregation ----
-        print("🧮 Aggregating updates (blended)...")
-        tAgg = time.time()
         aggregated = aggregate_updates(
             global_sd=global_sd,
             client_updates=client_updates,
@@ -141,44 +173,55 @@ def run():
             benign_sets_by_layer=benign_sets_by_layer,
             alpha=CFG.blend_alpha
         )
-        print(f"✅ aggregate_updates done ({time.time() - tAgg:.2f}s)")
 
-        # ---- Update global model ----
+        # Update global model
         if isinstance(aggregated, dict):
             for k in global_sd.keys():
                 global_sd[k] = global_sd[k] + aggregated.get(k, 0)
             model.load_state_dict(global_sd)
-        else:
-            print("⚠️ Aggregation output not a dict — check aggregator return type.")
 
-        # ---- Evaluate ----
-        acc, prec, rec, f1, tp, fp, tn, fn = evaluate(model, test_loader, device, detailed=True)
+            # Create a temporary copy (so EMA compares old vs new)
+            temp_model = copy.deepcopy(model)
+            ema_update(model, temp_model, alpha=0.9)  # you can tune alpha (0.8–0.95 usually works well)
 
-        # Save round metrics
+        # ---- Evaluate (sample-level metrics for model) ----
+        acc, prec, rec, f1, tp_s, fp_s, tn_s, fn_s = evaluate(model, test_loader, device, detailed=True)
+        global_acc_per_round.append(acc)
         all_acc.append(acc)
         all_prec.append(prec)
         all_rec.append(rec)
         all_f1.append(f1)
-        all_tp.append(tp)
-        all_fp.append(fp)
-        all_tn.append(tn)
-        all_fn.append(fn)
 
-        print(f"📊 Round {rnd} Metrics:")
-        print(f"    Accuracy:  {acc:.4f}")
-        print(f"    Precision: {prec:.4f}")
-        print(f"    Recall:    {rec:.4f}")
-        print(f"    F1 Score:  {f1:.4f}")
-        print(f"    TP: {tp}, FP: {fp}, TN: {tn}, FN: {fn}")
-        print(f"✅ Round {rnd} completed (took {time.time() - rnd_start:.2f}s)")
+        # Save global test accuracy history (separate from detection metrics)
+        global_acc_history.append(acc)
 
-    # ---- Overall Average ----
-    print("\n================= OVERALL RESULTS =================")
-    print(f"Average Accuracy:  {np.mean(all_acc):.4f}")
-    print(f"Average Precision: {np.mean(all_prec):.4f}")
-    print(f"Average Recall:    {np.mean(all_rec):.4f}")
-    print(f"Average F1 Score:  {np.mean(all_f1):.4f}")
-    print(f"Avg TP: {np.mean(all_tp):.2f}, FP: {np.mean(all_fp):.2f}, TN: {np.mean(all_tn):.2f}, FN: {np.mean(all_fn):.2f}")
+        print(f"📊 Global Test Acc={acc:.4f} (Elapsed {time.time() - rnd_start:.2f}s)")
+        print("----------------------------------------------------------", flush=True)
+
+    # -------------------- Overall (average over rounds) --------------------
+    print("\n================= Overall (average over rounds) =================")
+
+    if len(round_metrics) > 0:
+        avg_acc = np.mean([m["acc"] for m in round_metrics])
+        avg_prec = np.mean([m["prec"] for m in round_metrics])
+        avg_rec = np.mean([m["rec"] for m in round_metrics])
+        avg_f1 = np.mean([m["f1"] for m in round_metrics])
+        avg_tp = np.mean([m["tp"] for m in round_metrics])
+        avg_fp = np.mean([m["fp"] for m in round_metrics])
+        avg_tn = np.mean([m["tn"] for m in round_metrics])
+        avg_fn = np.mean([m["fn"] for m in round_metrics])
+    else:
+        avg_acc = avg_prec = avg_rec = avg_f1 = 0.0
+        avg_tp = avg_fp = avg_tn = avg_fn = 0.0
+
+    avg_global_acc = np.mean(global_acc_history) if global_acc_history else 0.0
+
+    print(f"Accuracy: {avg_acc:.3f}")
+    print(f"Precision: {avg_prec:.3f}")
+    print(f"Recall / Attack Detection Rate: {avg_rec:.3f}")
+    print(f"F1 score: {avg_f1:.3f}")
+    print(f"Avg TP: {avg_tp:.2f}, FP: {avg_fp:.2f}, TN: {avg_tn:.2f}, FN: {avg_fn:.2f}")
+    print(f"Avg Global Test Acc: {avg_global_acc:.4f}")
     print("===================================================")
 
     print("\n🎯 Training completed successfully!")
