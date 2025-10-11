@@ -9,20 +9,22 @@ class CFG:
     # Federated setup
     num_clients: int = 10
     malicious_frac: float = 0.3
-    rounds: int = 3
-    local_epochs: int = 1
+    rounds: int = 10
+    local_epochs: int = 4
     batch_size: int = 64
     lr: float = 0.01
 
     # DP
     dp_clip_norm: float = 1.0
-    dp_noise_mult: float = 0.2
+    dp_noise_mult: float = 0.0
 
     # Aggregation
     top_k: int | None = None
     blend_alpha: float = 0.5
     temperature: float = 1.0
 
+    # Verbosity
+    verbose: bool = True   # ✅ lowercase, proper dataclass field
 
     # Trust weights
     w_sim: float = 0.35
@@ -33,7 +35,7 @@ class CFG:
 
     # Data
     iid: bool = True
-    dirichlet_alpha: float = 0.5
+    dirichlet_alpha: float = 0.9
 
 CFG = CFG()
 
